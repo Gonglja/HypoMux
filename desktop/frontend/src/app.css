@@ -5506,6 +5506,10 @@ svg {
   margin: 0 16px 12px;
 }
 
+/* Lists hidden by the current policy must not leave empty columns behind. */
+.settings-resolver-grid[data-lists="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.settings-resolver-grid[data-lists="1"] { grid-template-columns: minmax(0, 1fr); }
+
 .settings-resolver-card {
   display: flex;
   min-width: 0;
@@ -5610,8 +5614,187 @@ svg {
   padding-top: 8px;
 }
 
+/* Split DNS: one compact row per adapter, expanding into two address lists.
+   Rows replace the old always-expanded cards so the group stays scannable when
+   several adapters are enabled and only one of them needs an intranet resolver. */
+.settings-split-summary {
+  color: var(--hm-text-tertiary);
+  font-size: var(--fontSizeBase200);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-split-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 16px 12px;
+}
+
+.settings-split-empty {
+  margin: 0 16px 12px;
+  padding: 12px 16px;
+  border: 1px dashed var(--hm-outer-border);
+  border-radius: var(--borderRadiusXLarge);
+  color: var(--hm-text-tertiary);
+  font-size: var(--fontSizeBase200);
+  line-height: var(--hm-line-height-reading);
+  text-align: center;
+}
+
+.settings-split-row {
+  border: 1px solid var(--hm-outer-border);
+  border-radius: var(--borderRadius2XLarge);
+  background: color-mix(in srgb, var(--hm-row-hover) 35%, transparent);
+  transition: border-color var(--hm-motion-fast) var(--hm-motion-ease-out),
+    background-color var(--hm-motion-fast) var(--hm-motion-ease-out);
+}
+
+.settings-split-row.is-open {
+  border-color: var(--hm-control-border-hover);
+  background: color-mix(in srgb, var(--hm-row-hover) 55%, transparent);
+}
+
+.settings-split-row.has-error {
+  border-color: color-mix(in srgb, var(--hm-danger) 58%, transparent);
+}
+
+.settings-split-row.is-orphan {
+  border-style: dashed;
+}
+
+.settings-split-head {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  padding-right: 12px;
+}
+
+.settings-split-toggle {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 8px 10px 12px;
+  border: 0;
+  border-radius: var(--borderRadius2XLarge);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-split-toggle:hover { background: var(--hm-row-hover); }
+.settings-split-toggle:focus-visible { outline: 2px solid var(--hm-focus-ring); outline-offset: -2px; }
+.settings-split-toggle[aria-expanded="true"] { background: transparent; }
+
+.settings-split-icon {
+  display: grid;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border-radius: var(--borderRadiusMedium);
+  background: var(--hm-row-hover);
+  color: var(--hm-text-secondary);
+}
+
+.settings-split-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-split-copy strong {
+  overflow: hidden;
+  color: var(--hm-text-primary);
+  font-size: var(--fontSizeBase300);
+  font-weight: var(--fontWeightSemibold);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-split-copy small {
+  overflow: hidden;
+  color: var(--hm-text-tertiary);
+  font-size: var(--fontSizeBase200);
+  line-height: var(--hm-line-height-reading);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-split-state { flex: none; }
+.settings-split-badge {
+  padding: 2px 8px;
+  border-radius: var(--borderRadiusFull);
+  background: var(--hm-row-hover);
+  color: var(--hm-text-tertiary);
+  font-size: var(--fontSizeBase200);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.settings-split-badge.is-error {
+  background: color-mix(in srgb, var(--hm-danger) 14%, transparent);
+  color: var(--hm-danger);
+}
+
+.settings-split-badge.is-pending {
+  background: color-mix(in srgb, var(--hm-warning) 16%, transparent);
+  color: var(--hm-warning);
+}
+
+.settings-split-chevron {
+  flex: none;
+  margin-right: 4px;
+  color: var(--hm-text-tertiary);
+  transition: transform var(--hm-motion-fast) var(--hm-motion-ease-out);
+}
+
+.settings-split-row.is-open .settings-split-chevron { transform: rotate(180deg); }
+
+.settings-split-body {
+  padding: 0 12px 12px;
+  animation: settings-content-enter var(--hm-motion-normal) var(--hm-motion-ease-out) both;
+}
+
+.settings-split-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  padding-top: 4px;
+}
+
+.settings-split-label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.settings-split-label h4 {
+  margin: 0;
+  color: var(--hm-text-secondary);
+  font-size: var(--fontSizeBase200);
+  font-weight: var(--fontWeightSemibold);
+}
+
+.settings-split-label > span {
+  color: var(--hm-text-tertiary);
+  font-size: var(--fontSizeBase200);
+}
+
+.settings-split-body .settings-resolver-note { margin: 0; }
+
+:is([data-motion="reduced"], [data-motion="off"]) .settings-split-body { animation: none; }
+
 @media (max-width: 1040px) {
   .settings-resolver-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-split-fields { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 700px) {
