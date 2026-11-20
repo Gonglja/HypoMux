@@ -112,8 +112,64 @@ func TestCustomDNSSettingsRejectInvalidEntries(t *testing.T) {
 	}
 }
 
-func TestTUNCustomDoHPreservesPortAndPath(t *testing.T) {
-	config := tunDNSConfiguration{Policy: "custom", DoHEndpoints: []tunDoHEndpoint{{IP: "1.1.1.1", Host: "dns.example.com", Port: 8443, Path: "/custom/query"}}}
+func TestAdapterDNSSettingsNormalizeAndValidate(t *testing.T) {
+	settings := DefaultSettings()
+	settings.AdapterDNS = []AdapterDNSConfig{{
+		AdapterID: "wifi-guid",
+		Domains:   []string{" CORP.LOCAL.", "corp.local", "  ", "intranet.example"},
+		Servers:   []string{"192.0.2.53", " 192.0.2.53 ", "192.0.2.54"},
+	}}
+	if err := validateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	saved := normalizeAdapterDNS(settings.AdapterDNS)
+	if len(saved) != 1 || len(saved[0].Domains) != 2 || saved[0].Domains[0] != "corp.local" {
+		t.Fatalf("domains = %+v", saved)
+	}
+	if len(saved[0].Servers) != 2 || saved[0].Servers[0] != "192.0.2.53" || saved[0].Servers[1] != "192.0.2.54" {
+		t.Fatalf("servers = %+v", saved)
+	}
+
+	// One list without the other is rejected: a half entry would silently
+	// resolve its domains through the public pool.
+	if err := validateSettings(AppSettings{AdapterDNS: []AdapterDNSConfig{{AdapterID: "wifi", Domains: []string{"corp.local"}}}}); err == nil {
+		t.Fatal("accepted domains without servers")
+	}
+	if err := validateSettings(AppSettings{AdapterDNS: []AdapterDNSConfig{{AdapterID: "wifi", Servers: []string{"192.0.2.53"}}}}); err == nil {
+		t.Fatal("accepted servers without domains")
+	}
+	if err := validateSettings(AppSettings{AdapterDNS: []AdapterDNSConfig{{Domains: []string{"corp.local"}, Servers: []string{"192.0.2.53"}}}}); err == nil {
+		t.Fatal("accepted an entry without an adapter id")
+	}
+	for _, address := range []string{"", "0.0.0.0", "224.0.0.1", "fe80::1", "192.0.2.53:53", "dns.corp.local"} {
+		bad := AppSettings{AdapterDNS: []AdapterDNSConfig{{AdapterID: "wifi", Domains: []string{"corp.local"}, Servers: []string{address}}}}
+		if err := validateSettings(bad); err == nil {
+			t.Errorf("accepted adapter DNS %q", address)
+		}
+	}
+	for _, domain := range []string{"https://corp.local", "corp.local/path", "-bad.local", "bad..local"} {
+		bad := AppSettings{AdapterDNS: []AdapterDNSConfig{{AdapterID: "wifi", Domains: []string{domain}, Servers: []string{"192.0.2.53"}}}}
+		if err := validateSettings(bad); err == nil {
+			t.Errorf("accepted adapter domain %q", domain)
+		}
+	}
+	// normalizeAdapterDNS drops unusable entries and orders by adapter id.
+	cleaned := normalizeAdapterDNS([]AdapterDNSConfig{
+		{AdapterID: "z-guid", Domains: []string{"b.local"}, Servers: []string{"192.0.2.53"}},
+		{AdapterID: "", Domains: []string{"x.local"}, Servers: []string{"192.0.2.53"}},
+		{AdapterID: "a-guid", Domains: []string{"a.local"}, Servers: []string{"192.0.2.53"}},
+		{AdapterID: "half-guid", Domains: []string{"half.local"}, Servers: nil},
+	})
+	if len(cleaned) != 2 || cleaned[0].AdapterID != "a-guid" || cleaned[1].AdapterID != "z-guid" {
+		t.Fatalf("cleaned = %+v", cleaned)
+	}
+	// Clearing the table entirely stays valid.
+	if err := validateSettings(DefaultSettings()); err != nil {
+		t.Fatalf("empty table rejected: %v", err)
+	}
+}
+
+func TestTUNCustomDoHPreservesPortAndPath(t *testing.T) {	config := tunDNSConfiguration{Policy: "custom", DoHEndpoints: []tunDoHEndpoint{{IP: "1.1.1.1", Host: "dns.example.com", Port: 8443, Path: "/custom/query"}}}
 	adapter := AdapterView{Name: "Ethernet", Address: "192.0.2.10"}
 	result, err := configuredTUNDNS(config, adapter)
 	if err != nil {

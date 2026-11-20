@@ -58,6 +58,13 @@ type tunConfigOptions struct {
 	// Resolve before TUN activation, independently of a custom DNS egress.
 	// Self-process/compatibility bypasses must not redetect the TUN as uplink.
 	SystemDirectAdapter *AdapterView
+	// Split DNS per adapter: one configured entry per adapter id. Each entry
+	// resolves its suffixes through servers pinned to that adapter's
+	// interface, ahead of the public pool and the FakeIP rule.
+	AdapterDNS []AdapterDNSConfig
+	// Adapters indexes the runtime views by id so each AdapterDNSConfig can be
+	// bound to the interface that owns it.
+	Adapters map[string]AdapterView
 }
 
 func writeSingBoxConfig(
@@ -246,6 +253,26 @@ func writeSingBoxConfigWithOptions(
 		}
 		dnsServers = dnsConfig["servers"].([]any)
 	}
+	// Split DNS lands ahead of the FakeIP rule below: suffix-matched names
+	// must get real addresses and never fall through to the public pool.
+	var adapterDNSServers []any
+	var adapterDNSRules []any
+	for _, entry := range options.AdapterDNS {
+		adapter, ok := options.Adapters[strings.ToLower(strings.TrimSpace(entry.AdapterID))]
+		if !ok || len(entry.Domains) == 0 || len(entry.Servers) == 0 {
+			continue
+		}
+		servers, rules, entryErr := buildAdapterDNSUpstream(adapter, entry)
+		if entryErr != nil {
+			return "", "", clashAPIConfig{}, entryErr
+		}
+		adapterDNSServers = append(adapterDNSServers, servers...)
+		adapterDNSRules = append(adapterDNSRules, rules...)
+	}
+	if len(adapterDNSServers) > 0 {
+		dnsConfig["servers"] = append(dnsServers, adapterDNSServers...)
+		dnsServers = dnsConfig["servers"].([]any)
+	}
 	if usesFakeIP {
 		dnsConfig["servers"] = append(dnsServers,
 			map[string]any{
@@ -260,8 +287,11 @@ func writeSingBoxConfigWithOptions(
 			fakeRule["protocol"] = []string{"dns"}
 		}
 		poolRules, _ := dnsConfig["rules"].([]any)
-		dnsConfig["rules"] = append([]any{fakeRule}, poolRules...)
+		dnsConfig["rules"] = append(append(append([]any{}, adapterDNSRules...), fakeRule), poolRules...)
 		dnsConfig["reverse_mapping"] = true
+	} else if len(adapterDNSRules) > 0 {
+		poolRules, _ := dnsConfig["rules"].([]any)
+		dnsConfig["rules"] = append(adapterDNSRules, poolRules...)
 	}
 	ipv4Address := options.IPv4Address
 	if ipv4Address == "" {
@@ -472,8 +502,7 @@ func buildDNSUpstreamForPolicy(
 	adapter AdapterView,
 	result dnsResolveResult,
 	policy string,
-) (map[string]any, error) {
-	policy = normalizeTunDNSPolicy(policy)
+) (map[string]any, error) {	policy = normalizeTunDNSPolicy(policy)
 	transport := strings.ToLower(strings.TrimSpace(result.Transport))
 	if policy == "dot" && transport != "dot" {
 		return nil, fmt.Errorf("DoT 策略不允许使用其他 DNS 传输：%s", result.Transport)
@@ -482,6 +511,101 @@ func buildDNSUpstreamForPolicy(
 		return nil, fmt.Errorf("DNS 策略 off 不允许使用加密上游：%s", result.Server)
 	}
 	return buildDNSUpstream(adapter, result)
+}
+
+// buildAdapterDNSUpstream emits one legacy upstream per configured resolver of
+// one adapter entry, each pinned to that adapter's interface, plus an ordered
+// evaluate/respond chain that routes the entry's suffixes through the servers
+// in turn. Every rule carries the suffixes: without them the fallback
+// evaluates would also send unmatched queries to these servers.
+func buildAdapterDNSUpstream(adapter AdapterView, entry AdapterDNSConfig) ([]any, []any, error) {
+	base := "dns-adapter-" + sanitizeDNSTagToken(entry.AdapterID)
+	type pinned struct {
+		tag    string
+		server string
+	}
+	var ordered []pinned
+	seen := map[string]bool{}
+	for _, server := range entry.Servers {
+		ip := net.ParseIP(strings.TrimSpace(server))
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() {
+			return nil, nil, fmt.Errorf("网卡 %s 的 DNS 地址无效：%s", entry.AdapterID, server)
+		}
+		address := ip.String()
+		if seen[address] {
+			continue
+		}
+		seen[address] = true
+		tag := base
+		if len(ordered) > 0 {
+			tag = fmt.Sprintf("%s-%d", base, len(ordered))
+		}
+		ordered = append(ordered, pinned{tag: tag, server: address})
+	}
+	if len(ordered) == 0 {
+		return nil, nil, fmt.Errorf("网卡 %s 的 DNS 地址为空", entry.AdapterID)
+	}
+	suffixes := []any{}
+	for _, domain := range entry.Domains {
+		suffix := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), ".")
+		if suffix != "" {
+			suffixes = append(suffixes, suffix)
+			suffixes = append(suffixes, "."+suffix)
+		}
+	}
+	serverEntries := make([]any, 0, len(ordered))
+	rules := make([]any, 0, len(ordered))
+	for _, entryServer := range ordered {
+		upstream := map[string]any{
+			"type": "udp", "tag": entryServer.tag, "server": entryServer.server, "server_port": 53,
+		}
+		if name := strings.TrimSpace(adapter.Name); name != "" {
+			upstream["bind_interface"] = name
+		}
+		if address := strings.TrimSpace(adapter.Address); address != "" {
+			upstream["inet4_bind_address"] = address
+		}
+		if address := strings.TrimSpace(adapter.SourceIPv6); address != "" {
+			upstream["inet6_bind_address"] = address
+		}
+		serverEntries = append(serverEntries, upstream)
+		// An evaluate/respond chain, never a plain route: a route rule would
+		// terminate on the first server and both strand the remaining servers
+		// and leak failed lookups to the public pool below.
+		rules = append(rules, map[string]any{
+			"domain_suffix": suffixes, "action": "evaluate", "server": entryServer.tag, "tag": entryServer.tag, "timeout": "500ms",
+		})
+		rules = append(rules, map[string]any{
+			"match_response": entryServer.tag, "response_rcode": "NOERROR", "action": "respond",
+		})
+		rules = append(rules, map[string]any{
+			"match_response": entryServer.tag, "response_rcode": "NXDOMAIN", "action": "respond",
+		})
+	}
+	// Every server failed: return SERVFAIL rather than letting the query fall
+	// through to the public DNS rules below.
+	rules = append(rules, map[string]any{
+		"domain_suffix": suffixes, "action": "predefined", "rcode": "SERVFAIL",
+	})
+	return serverEntries, rules, nil
+}
+
+// sanitizeDNSTagToken keeps adapter ids safe inside sing-box server tags:
+// tags must stay printable ASCII without separators that rules cannot quote.
+func sanitizeDNSTagToken(id string) string {
+	var builder strings.Builder
+	for _, character := range strings.ToLower(strings.TrimSpace(id)) {
+		switch {
+		case character >= 'a' && character <= 'z', character >= '0' && character <= '9', character == '-':
+			builder.WriteRune(character)
+		default:
+			builder.WriteRune('-')
+		}
+	}
+	if builder.Len() == 0 {
+		return "adapter"
+	}
+	return builder.String()
 }
 
 func buildDNSUpstream(adapter AdapterView, result dnsResolveResult) (map[string]any, error) {

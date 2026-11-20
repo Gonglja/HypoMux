@@ -45,7 +45,7 @@ import type { AccentPreset, AppearanceMode, MotionMode, PanelMaterial, WindowMat
 import { useI18n } from "../i18n/i18n";
 import { SettingsAddressList } from "./SettingsAddressList";
 import { SettingsNavigation, settingsCategories, useSettingsCategory } from "./SettingsNavigation";
-import { validDNSAddress, validDoHAddress, validDoTAddress } from "./dnsSettings";
+import { validDNSAddress, validDoHAddress, validDoTAddress, validAdapterDNSTag } from "./dnsSettings";
 
 const emptySettings: CompleteAppSettings = {
   ai_enabled: true,
@@ -237,12 +237,13 @@ export function SettingsPage({
   // Manual network edits must never leak into auto-saved preference updates.
   const pageActive = usePageActive();
   const settingsRevision = useRef(0);
-  const [networkDraft, setNetworkDraft] = useState<Partial<Pick<CompleteAppSettings, "dns_server" | "dns_servers" | "doh_servers" | "dot_servers" | "dns_policy" | "dns_egress_mode" | "dns_adapter_id">> & { socks_port?: string; http_port?: string }>({});
+  const [networkDraft, setNetworkDraft] = useState<Partial<Pick<CompleteAppSettings, "dns_server" | "dns_servers" | "doh_servers" | "dot_servers" | "dns_policy" | "dns_egress_mode" | "dns_adapter_id" | "adapter_dns">> & { socks_port?: string; http_port?: string }>({});
   const [networkValidationAttempted, setNetworkValidationAttempted] = useState(false);
   const networkSettings = { ...settings, ...networkDraft };
   const dnsServers = networkSettings.dns_servers ?? [networkSettings.dns_server];
   const dohServers = networkSettings.doh_servers ?? [];
   const dotServers = networkSettings.dot_servers ?? [];
+  const adapterDNS = networkSettings.adapter_dns ?? [];
   const networkDirty = Object.entries(networkDraft).some(([key, value]) =>
     key === "socks_port" || key === "http_port"
       ? String(settings[key]) !== value
@@ -296,6 +297,15 @@ export function SettingsPage({
   const customDoHMissing = networkSettings.dns_policy === "custom" && dohServers.length === 0;
   const dotErrors = dotServers.map(value => validDoTAddress(value) ? "" : text("请输入 tls://域名[:端口]，如 tls://dns.alidns.com。", "Enter tls://hostname[:port], e.g. tls://dns.alidns.com."));
   const customDoTMissing = networkSettings.dns_policy === "dot" && dotServers.length === 0;
+  // Per-adapter split DNS: every entry's domains and servers validate on their
+  // own; the backend also requires both lists of an entry to pair up, and the
+  // UI surfaces that requirement as a per-entry error below.
+  const adapterDNSErrors = adapterDNS.map(entry => ({
+    domains: (entry.domains ?? []).map(value => validAdapterDNSTag(value) ? "" : text("请输入有效域名，如 corp.local。", "Enter a valid domain, e.g. corp.local.")),
+    servers: (entry.servers ?? []).map(value => validDNSAddress(value) ? "" : text("请输入有效的单播 IPv4 或 IPv6 地址。", "Enter a valid unicast IPv4 or IPv6 address.")),
+    pairInvalid: entry.adapter_id !== "" && (entry.domains?.length ?? 0) !== (entry.servers?.length ?? 0)
+      && ((entry.domains?.length ?? 0) === 0 || (entry.servers?.length ?? 0) === 0),
+  }));
   const backgroundInput = useRef<HTMLInputElement>(null);
   const settingsPageRef = useRef<HTMLElement>(null);
   const adapterRuntimeRef = useRef(adapterRuntime);
@@ -427,7 +437,8 @@ export function SettingsPage({
 
   const saveNetwork = async () => {
     setNetworkValidationAttempted(true);
-    if (Object.values(portErrors).some(Boolean) || dnsErrors.some(Boolean) || dohErrors.some(Boolean) || dotErrors.some(Boolean) || customDoHMissing || customDoTMissing) {
+    if (Object.values(portErrors).some(Boolean) || dnsErrors.some(Boolean) || dohErrors.some(Boolean) || dotErrors.some(Boolean) || customDoHMissing || customDoTMissing
+      || adapterDNSErrors.some(entry => entry.domains.some(Boolean) || entry.servers.some(Boolean) || entry.pairInvalid)) {
       requestAnimationFrame(() => {
         const root = settingsPageRef.current;
         const invalid = root?.querySelector<HTMLInputElement>('[aria-invalid="true"] input, input[aria-invalid="true"]')
@@ -981,8 +992,70 @@ export function SettingsPage({
                     </div>
                   </section>
                 </div>
-                <SettingRow title={t("settings_dns_egress")} description={t("settings_dns_egress_hint")}>
-                  <SettingDropdown
+                <SettingRow title={text("网卡 DNS 分流", "Per-adapter split DNS")} description={text(
+                  "为每张已启用的网卡单独配置域名后缀与 DNS：匹配后缀的域名经该网卡解析，其余域名仍走上面的公共 DNS。需虚拟网卡（TUN）模式。",
+                  "Configure domain suffixes and resolvers per enabled adapter: suffix-matched domains resolve through that adapter, everything else keeps using the public DNS above. Requires TUN mode.",
+                )}>{null}</SettingRow>
+                {adapters.filter(adapter => adapter.selected && adapter.operational).map(adapter => {
+                  const entryIndex = adapterDNS.findIndex(entry => entry.adapter_id === adapter.id);
+                  const entry = entryIndex >= 0 ? adapterDNS[entryIndex] : { adapter_id: adapter.id, domains: [], servers: [] };
+                  const errors = adapterDNSErrors[entryIndex] ?? { domains: [], servers: [], pairInvalid: false };
+                  const updateEntry = (patch: Partial<typeof entry>) => {
+                    setNetworkDraft(current => {
+                      const list = [...(current.adapter_dns ?? adapterDNS)];
+                      const next = { ...entry, ...patch };
+                      if (next.domains.length === 0 && next.servers.length === 0) {
+                        const without = list.filter(item => item.adapter_id !== adapter.id);
+                        return { ...current, adapter_dns: without.length > 0 ? without : [] };
+                      }
+                      if (entryIndex >= 0) list[entryIndex] = next;
+                      else list.push(next);
+                      return { ...current, adapter_dns: list };
+                    });
+                  };
+                  return (
+                    <section className="settings-resolver-card" key={adapter.id} aria-labelledby={`settings-adapter-dns-${adapter.id}`}>
+                      <div className="settings-resolver-heading">
+                        <h3 id={`settings-adapter-dns-${adapter.id}`}>{text("网卡", "Adapter")} · {adapter.name}</h3>
+                        <span>{text("域名后缀与 DNS", "Suffixes and resolvers")}</span>
+                      </div>
+                      <div className="settings-resolver-grid">
+                        <div>
+                          <div className="settings-resolver-heading">
+                            <h4>{text("域名后缀", "Suffixes")}</h4>
+                            <span>{text("如 corp.local", "e.g. corp.local")}</span>
+                          </div>
+                          <SettingsAddressList
+                            disabled={loading || loadFailed || saving} values={entry.domains} label={text("域名", "Domain")}
+                            addLabel={text("添加域名", "Add domain")} removeLabel={text("删除域名", "Remove domain")}
+                            placeholder="corp.local"
+                            emptyHint={text("暂无域名后缀", "No domain suffixes")}
+                            errors={networkValidationAttempted ? errors.domains : []}
+                            onChange={values => updateEntry({ domains: values })} />
+                        </div>
+                        <div>
+                          <div className="settings-resolver-heading">
+                            <h4>{text("DNS 地址", "DNS addresses")}</h4>
+                            <span>{text("IPv4 / IPv6", "IPv4 / IPv6")}</span>
+                          </div>
+                          <SettingsAddressList
+                            disabled={loading || loadFailed || saving} values={entry.servers} label={text("DNS", "DNS")}
+                            addLabel={text("添加 DNS", "Add DNS")} removeLabel={text("删除 DNS", "Remove DNS")}
+                            placeholder="192.168.1.53"
+                            emptyHint={text("暂无 DNS 地址", "No DNS servers")}
+                            errors={networkValidationAttempted ? errors.servers : []}
+                            onChange={values => updateEntry({ servers: values })} />
+                        </div>
+                      </div>
+                      <div className="settings-resolver-note">
+                        {networkValidationAttempted && errors.pairInvalid
+                          ? <span className="settings-address-error" aria-live="polite">{text("域名与 DNS 需同时填写才能生效。", "Fill domains and DNS together for this adapter to take effect.")}</span>
+                          : <span className="settings-address-hint">{text("匹配后缀（含子域名）的查询经这张网卡解析；两个列表都为空时该网卡不参与分流。", "Suffix-matched queries (including subdomains) resolve through this adapter; with both lists empty it stays out of split DNS.")}</span>}
+                      </div>
+                    </section>
+                  );
+                })}
+                <SettingRow title={t("settings_dns_egress")} description={t("settings_dns_egress_hint")}><SettingDropdown
                     value={networkSettings.dns_egress_mode === "adapter" ? `adapter:${networkSettings.dns_adapter_id ?? ""}` : networkSettings.dns_egress_mode}
                     disabled={loading || loadFailed || saving}
                     options={[

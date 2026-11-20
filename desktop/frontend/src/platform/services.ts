@@ -60,17 +60,22 @@ export type RuleSet = {
 };
 
 export type FamilyRuntimeHealth = { state: string; successes: number; failures: number; consecutive_failures: number };
+
+// Per-adapter split DNS: domain suffixes resolved through the servers of one
+// network adapter. Mirrors services.AdapterDNSConfig.
+export type AdapterDNSConfig = { adapter_id: string; domains: string[]; servers: string[] };
 export type EngineSnapshot = Omit<GeneratedEngineSnapshot, "adapters"> & { strategy?: string; ipv4_only_fallback?: boolean; adapters: Array<NonNullable<GeneratedEngineSnapshot["adapters"]>[number] & { ipv4_health?: FamilyRuntimeHealth; ipv6_health?: FamilyRuntimeHealth }> | null };
 
 export type RoutingSnapshot = Omit<GeneratedRoutingSnapshot, "match_order" | "revision"> & { match_order?: string[] | null; revision?: string };
 
 export type AdapterView = GeneratedAdapterView & { is_virtual?: boolean; ipv6_gateway?: string; ipv6_metric?: number; ipv6_automatic_metric?: boolean };
 
-export type CompleteAppSettings = Omit<AppSettings, "ai_enabled" | "default_outbound" | "dns_servers" | "doh_servers" | "dot_servers"> & {
+export type CompleteAppSettings = Omit<AppSettings, "ai_enabled" | "default_outbound" | "dns_servers" | "doh_servers" | "dot_servers" | "adapter_dns"> & {
 	// Optional for settings written before configurable resolver lists.
 	dns_servers?: string[];
 	doh_servers?: string[];
 	dot_servers?: string[];
+  adapter_dns?: AdapterDNSConfig[];
   ai_enabled?: boolean;
   default_outbound?: string;
   update_channel?: "stable" | "preview";

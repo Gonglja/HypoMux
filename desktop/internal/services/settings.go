@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -50,10 +52,23 @@ type AppSettings struct {
 	DNSPolicy           string                `json:"dns_policy"`
 	DNSEgressMode       string                `json:"dns_egress_mode"`
 	DNSAdapterID        string                `json:"dns_adapter_id,omitempty"`
+	// Split DNS per adapter: each enabled adapter may carry its own domain
+	// suffixes and resolver addresses. Suffix-matched queries resolve through
+	// that adapter's servers, pinned to its interface. One entry per adapter.
+	AdapterDNS []AdapterDNSConfig `json:"adapter_dns,omitempty"`
 	SelectedAdapterIDs  []string              `json:"selected_adapter_ids"`
 	AdapterWeights      map[string]int        `json:"adapter_weights"`
 	RoutingRules        []RoutingRule         `json:"routing_rules"`
 	RuleSets            []RuleSet             `json:"rule_sets,omitempty"`
+}
+
+// AdapterDNSConfig binds a domain-suffix list to the resolver addresses of one
+// network adapter. Domains and servers fill or clear together, so a half entry
+// can never silently resolve its domains through the public pool.
+type AdapterDNSConfig struct {
+	AdapterID string   `json:"adapter_id"`
+	Domains   []string `json:"domains"`
+	Servers   []string `json:"servers"`
 }
 
 type WFPCompatibilityState struct {
@@ -342,6 +357,8 @@ func (s *SettingsService) UpdateFields(values AppSettings, fields []string) (App
 			next.DNSEgressMode = values.DNSEgressMode
 		case "dns_adapter_id":
 			next.DNSAdapterID = values.DNSAdapterID
+		case "adapter_dns":
+			next.AdapterDNS = cloneAdapterDNS(values.AdapterDNS)
 		default:
 			return AppSettings{}, fmt.Errorf("不支持通过设置页修改字段：%s", field)
 		}
@@ -380,6 +397,11 @@ func (s *SettingsService) updateLocked(next AppSettings) (AppSettings, error) {
 	}
 	next.SelectedAdapterIDs = uniqueNonEmpty(next.SelectedAdapterIDs)
 	next.DNSAdapterID = strings.TrimSpace(next.DNSAdapterID)
+	// Preserve nil-vs-empty: an untouched list must stay nil so scoped field
+	// updates compare equal to the authoritative state they merge with.
+	if next.AdapterDNS != nil {
+		next.AdapterDNS = normalizeAdapterDNS(next.AdapterDNS)
+	}
 	next.AdapterWeights = cloneWeights(next.AdapterWeights)
 	next.RoutingRules = append([]RoutingRule(nil), next.RoutingRules...)
 	if next.AdapterWeights == nil {
@@ -772,6 +794,9 @@ func validateSettings(value AppSettings) error {
 	default:
 		return fmt.Errorf("不支持的 DNS 出口模式：%s", value.DNSEgressMode)
 	}
+	if err := normalizeAdapterDNSSettings(&value); err != nil {
+		return err
+	}
 	if len(value.DNSAdapterID) > 256 || strings.ContainsRune(value.DNSAdapterID, '\x00') {
 		return errors.New("DNS 出口网卡标识无效")
 	}
@@ -876,6 +901,9 @@ func cloneSettings(value AppSettings) AppSettings {
 	if value.DoTServers != nil {
 		result.DoTServers = append([]string{}, value.DoTServers...)
 	}
+	if value.AdapterDNS != nil {
+		result.AdapterDNS = cloneAdapterDNS(value.AdapterDNS)
+	}
 	result.SelectedAdapterIDs = append([]string(nil), value.SelectedAdapterIDs...)
 	result.AdapterWeights = cloneWeights(value.AdapterWeights)
 	result.RoutingRules = append([]RoutingRule(nil), value.RoutingRules...)
@@ -901,6 +929,64 @@ func cloneWeights(value map[string]int) map[string]int {
 		result[key] = weight
 	}
 	return result
+}
+
+func cloneAdapterDNS(value []AdapterDNSConfig) []AdapterDNSConfig {
+	if value == nil {
+		return nil
+	}
+	result := make([]AdapterDNSConfig, 0, len(value))
+	for _, entry := range value {
+		entry.Domains = append([]string(nil), entry.Domains...)
+		entry.Servers = append([]string(nil), entry.Servers...)
+		result = append(result, entry)
+	}
+	return result
+}
+
+// normalizeAdapterDNS keeps one entry per adapter, normalizes every domain and
+// server value (trim, lowercase, no trailing dot, canonical IP form), orders
+// entries by adapter id for a stable persisted form, and drops entries whose
+// lists no longer pair up.
+func normalizeAdapterDNS(value []AdapterDNSConfig) []AdapterDNSConfig {
+	result := make([]AdapterDNSConfig, 0, len(value))
+	seen := map[string]bool{}
+	for _, entry := range value {
+		entry.AdapterID = strings.TrimSpace(entry.AdapterID)
+		entry.Domains = normalizeAdapterDNSDomains(entry.Domains)
+		entry.Servers = normalizeAdapterDNSServers(entry.Servers)
+		if entry.AdapterID == "" || len(entry.Domains) == 0 || len(entry.Servers) == 0 || seen[entry.AdapterID] {
+			continue
+		}
+		seen[entry.AdapterID] = true
+		result = append(result, entry)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].AdapterID < result[j].AdapterID })
+	if len(result) == 0 {
+		return nil
+	}
+	return result
+}
+
+func normalizeAdapterDNSDomains(value []string) []string {
+	result := make([]string, 0, len(value))
+	for _, domain := range value {
+		domain = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(domain), ".")))
+		if domain != "" {
+			result = append(result, domain)
+		}
+	}
+	return uniqueNonEmpty(result)
+}
+
+func normalizeAdapterDNSServers(value []string) []string {
+	result := make([]string, 0, len(value))
+	for _, server := range value {
+		if ip := net.ParseIP(strings.TrimSpace(server)); ip != nil {
+			result = append(result, ip.String())
+		}
+	}
+	return uniqueNonEmpty(result)
 }
 
 func uniqueNonEmpty(values []string) []string {
